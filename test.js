@@ -217,3 +217,37 @@ console.assert(resSanitizacao.limpo.includes('<b>Produto Original</b>'), 'HTML s
 console.log('✅ 20. Higienizador W3C Anti-XSS & Anti-SQLi OK\n');
 
 console.log('🎉 Todos os 20 testes unitários do AntiFraude Pro passaram com 100% de sucesso!');
+
+// 21. Antiabuso do worker: 405/Allow, chave falsa sem elevação, tetos, sync/vazamentos
+import worker from './worker.js';
+function assert(cond, msg) {
+  if (!cond) { console.error(`❌ FALHA: ${msg}`); throw new Error(msg); }
+  console.log(`✅ ${msg}`);
+}
+const ipTeste = (n) => ({ 'cf-connecting-ip': `198.51.100.${n}`, 'user-agent': 'Mozilla/5.0' });
+const json = (n, extra = {}) => ({ ...ipTeste(n), 'Content-Type': 'application/json', ...extra });
+let res = await worker.fetch(new Request('https://api.test/api/antifraude/analisar', { method: 'PUT', headers: json(20), body: '{}' }));
+assert(res.status === 405 && res.headers.get('allow') === 'POST', 'PUT /analisar responde 405 com Allow: POST');
+res = await worker.fetch(new Request('https://api.test/api/antifraude/cartao', { headers: ipTeste(21) }));
+assert(res.status === 405, 'GET /cartao responde 405 (cartão só via POST, nunca na URL)');
+res = await worker.fetch(new Request('https://api.test/api/antifraude/analisar', {
+  method: 'POST', headers: json(22, { 'x-api-key': 'af_pro_chavefalsa', Authorization: 'Bearer master_chavefalsa' }), body: '{}'
+}));
+assert(res.status === 200, 'POST /analisar sem chave válida responde 200');
+assert((await res.json()).plano === 'Gratuito', 'Chave falsa mantém plano Gratuito (sem elevação)');
+assert(res.headers.get('x-ratelimit-limit') === '120', 'Chave falsa mantém teto de 120/min');
+assert((res.headers.get('access-control-expose-headers') || '').includes('Retry-After'), 'Expõe headers de cota/Retry-After');
+assert(res.headers.get('cache-control') === 'no-store', 'Resposta com no-store');
+res = await worker.fetch(new Request('https://api.test/api/antifraude/analisar', {
+  method: 'POST', headers: json(23), body: JSON.stringify({ x: 'a'.repeat(100000) })
+}));
+assert(res.status === 413, 'Corpo de 100 KB responde 413');
+res = await worker.fetch(new Request('https://api.test/api/antifraude/sync', { method: 'POST', headers: json(24), body: '{}' }));
+assert(res.status === 403, 'Sync público responde 403 (só cron interno)');
+res = await worker.fetch(new Request('https://api.test/api/vazamentos', { headers: ipTeste(25) }));
+assert(res.status === 501 && (await res.json()).encontradoEmVazamentos === null, 'Vazamentos sem fonte responde 501 honesto');
+res = await worker.fetch(new Request('https://api.test/api/antifraude/health', { headers: ipTeste(26) }));
+assert(res.status === 200 && res.headers.get('x-ratelimit-limit') === '120', '/health responde 200 com headers de cota');
+res = await worker.fetch(new Request('https://api.test/api/antifraude/analisar', { method: 'OPTIONS', headers: ipTeste(27) }));
+assert(res.status === 204, 'OPTIONS responde 204');
+console.log('\n🎉 Antiabuso do worker OK!');

@@ -10,16 +10,45 @@
 
 import { AntiFraudePro } from './antifraude-pro.js';
 
+// Antiabuso: API pública de consulta, sem chave obrigatória e sem elevação
+// por chave falsa/inventada. Respostas nunca cacheáveis (podem conter PII).
+const RATE_LIMIT = 120;
+const MAX_BODY_BYTES = 16384;
+const EXPOSE_HEADERS = 'X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After';
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key, cf-turnstile-response',
+  'Access-Control-Allow-Headers': 'Content-Type, cf-turnstile-response',
+  'Access-Control-Expose-Headers': EXPOSE_HEADERS,
   'Access-Control-Max-Age': '86400',
+  'Cache-Control': 'no-store',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
-  'Referrer-Policy': 'strict-origin-when-cross-origin',
-  'X-Ponte-Version': '3.0.0'
+  'Referrer-Policy': 'no-referrer'
 };
+function rateHeaders(rl) {
+  return {
+    'X-RateLimit-Limit': String(RATE_LIMIT),
+    'X-RateLimit-Remaining': String(Math.max(0, rl.remaining)),
+    'X-RateLimit-Reset': String(Math.ceil(rl.resetAt / 1000)),
+    'Access-Control-Expose-Headers': EXPOSE_HEADERS
+  };
+}
+function erroJson(status, error, rl, extra = {}) {
+  return new Response(JSON.stringify({ ok: false, error }, null, 2), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS, ...(rl ? rateHeaders(rl) : {}), ...extra }
+  });
+}
+// Métodos por rota conhecida; rota desconhecida continua 404.
+const ROTAS_METODOS = [
+  [['/api/antifraude/analisar', '/api/antifraude/transacao', '/api/analisar-fraude', '/api/transacao/analisar',
+    '/api/antifraude/cartao', '/api/cartao/validar',
+    '/api/sanitizar-xss', '/api/antifraude/sanitizar-xss', '/api/antifraude/sanitizar'], ['POST']],
+  [['/api/antifraude/telefone', '/api/telefone/validar', '/api/antifraude/email', '/api/email/validar'], ['GET', 'POST']],
+  [['/health', '/api/antifraude/health', '/api/device-id', '/api/antifraude/device-id',
+    '/api/reputacao-ip', '/api/antifraude/reputacao-ip', '/api/antifraude/ip'], ['GET']]
+];
 
 const ipBuckets = new Map();
 let baseR2Carregada = false;
@@ -140,7 +169,7 @@ async function carregarBasesR2(env = {}) {
   } catch (_) {}
 }
 
-export default {
+const workerHandlers = {
   /**
    * Gatilho Cron Semanal do Cloudflare Workers (Toda segunda-feira às 03:00 UTC)
    */
@@ -153,14 +182,10 @@ export default {
     }
   },
 
-  async fetch(request, env = {}, ctx) {
+  async fetchInner(request, env = {}, ctx) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/$/, '') || '/';
 
-    // 1. Preflight CORS
-    if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
-    }
 
     // Carregamento de listas do R2 em background
     if (env.ANTIFRAUDE_R2 && !baseR2Carregada) {
@@ -175,20 +200,9 @@ export default {
       request.headers.get('x-real-ip') ||
       '127.0.0.1';
 
-    const rl = checkRateLimit(clientIp);
-    if (!rl.ok) {
-      return new Response(JSON.stringify({
-        ok: false,
-        error: 'Limite de requisições excedido (Rate Limit: 120 req/min).',
-        resetAt: new Date(rl.resetAt).toISOString()
-      }), {
-        status: 429,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
-      });
-    }
 
-    const apiKey = request.headers.get('x-api-key') || request.headers.get('authorization') || '';
-    const hasApiKey = !!apiKey;
+    // Chave enviada é ignorada: não exige e não eleva plano nem teto.
+    const plano = 'Gratuito';
 
     const cf = request.cf || {};
     const asn = cf.asn || request.headers.get('cf-as-number') || '';
@@ -242,24 +256,9 @@ export default {
       isDatacenter: /amazon|google|microsoft|azure|digitalocean|hetzner|ovh|linode|oracle|cloudflare/i.test(asOrg)
     };
 
-    // 3. Rota de Saúde & Telemetria do Cluster
+    // 3. Rota de Saúde
     if (path === '/health' || path === '/api/antifraude/health') {
-      return new Response(JSON.stringify({
-        ok: true,
-        service: 'AntiFraude Pro Edge Engine',
-        version: AntiFraudePro.version,
-        status: 'online',
-        colo: cf.colo || 'LOCAL',
-        cronTrigger: '0 3 * * 1 (Semanal, Segunda-feira 03:00 UTC)',
-        cloudflareIntegrations: {
-          botManagement: botScore !== null,
-          threatScoreEnabled: true,
-          ja3TlsFingerprint: ja3Hash !== null,
-          http3Quic: httpProtocol.includes('HTTP/3'),
-          r2Storage: !!env.ANTIFRAUDE_R2
-        },
-        timestamp: new Date().toISOString()
-      }), {
+      return new Response(JSON.stringify({ ok: true, status: 'online' }), {
         headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
       });
     }
@@ -272,33 +271,17 @@ export default {
         ok: true,
         deviceId: `dev_${hash}`,
         deviceUuid: AntiFraudePro.hexParaUuid(hash),
-        ip: clientIp,
-        rede: {
-          provedor: asOrg,
-          cidade: city,
-          estado: region,
-          pais: country,
-          colo: cf.colo || 'LOCAL',
-          protocolo: httpProtocol
-        },
-        seguranca: {
-          isDatacenter: contextoRede.isDatacenter,
-          isHeadless: contextoRede.isHeadless,
-          botScore,
-          threatScore
-        },
+        naoUsarParaBloqueio: true,
+        uso: 'Identificador heurístico de navegador/rede; não é identidade e não deve bloquear ninguém sozinho.',
         timestamp: new Date().toISOString()
       }), {
         headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
       });
     }
 
-    // 5. Rota de Sincronização Manual / Gatilho de Atualização de Bases
+    // 5. Sincronização de bases: só pelo cron interno, nunca pela rota pública
     if (path === '/api/antifraude/sync' || path === '/api/sync') {
-      const syncResult = await sincronizarBases(env);
-      return new Response(JSON.stringify(syncResult, null, 2), {
-        headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
-      });
+      return erroJson(403, 'Sincronização disponível apenas via agendamento interno.');
     }
 
     // 6. Rota Expressa de Cartão de Crédito (Luhn + Bandeira + Teste)
@@ -317,7 +300,7 @@ export default {
       return new Response(JSON.stringify({
         ok: true,
         ...resCartao,
-        plano: hasApiKey ? 'Pro' : 'Gratuito'
+        plano
       }, null, 2), {
         headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
       });
@@ -325,12 +308,15 @@ export default {
 
     // 7. Rota Expressa de Telefone & Detecção ANATEL 0303/0304
     if (path === '/api/antifraude/telefone' || path === '/api/telefone/validar') {
-      const numero = url.searchParams.get('numero') || url.searchParams.get('telefone') || '';
+      let numero = url.searchParams.get('numero') || url.searchParams.get('telefone') || '';
+      if (!numero && request.method === 'POST') {
+        try { const b = await request.clone().json(); numero = b.numero || b.telefone || ''; } catch (_) {}
+      }
       const resTel = AntiFraudePro.analisarTelefone(numero);
       return new Response(JSON.stringify({
         ok: true,
         ...resTel,
-        plano: hasApiKey ? 'Pro' : 'Gratuito'
+        plano
       }, null, 2), {
         headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
       });
@@ -338,12 +324,15 @@ export default {
 
     // 8. Rota Expressa de E-mail (Descartáveis + Entropia de Shannon)
     if (path === '/api/antifraude/email' || path === '/api/email/validar') {
-      const email = url.searchParams.get('email') || '';
+      let email = url.searchParams.get('email') || '';
+      if (!email && request.method === 'POST') {
+        try { const b = await request.clone().json(); email = b.email || ''; } catch (_) {}
+      }
       const resEmail = AntiFraudePro.analisarEmail(email);
       return new Response(JSON.stringify({
         ok: true,
         ...resEmail,
-        plano: hasApiKey ? 'Pro' : 'Gratuito'
+        plano
       }, null, 2), {
         headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
       });
@@ -367,7 +356,7 @@ export default {
         isProxyOrVpn: isTorOrProxy,
         threatScore: threatScore,
         reputacao: isKnownThreat ? 'ALTO_RISCO' : (isDc ? 'SUSPEITO_DATACENTER' : 'CONFIAVEL'),
-        plano: hasApiKey ? 'Pro' : 'Gratuito'
+        plano
       }, null, 2), {
         headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
       });
@@ -391,26 +380,21 @@ export default {
         ok: true,
         ...resSanitizacao,
         statusW3c: resSanitizacao.payloadLimpo ? 'CLEAN_PAYLOAD' : 'SANITIZED_ALERT',
-        plano: hasApiKey ? 'Pro' : 'Gratuito'
+        plano
       }, null, 2), {
         headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
       });
     }
 
-    // 11. Consulta de Vazamentos Públicos (/api/vazamentos)
+    // 11. Vazamentos: sem fonte conectada, responde indisponível (não inventa resultado)
     if (path === '/api/vazamentos' || path === '/api/antifraude/vazamentos') {
-      const doc = (url.searchParams.get('documento') || url.searchParams.get('email') || '').trim();
-      const hash = AntiFraudePro.hashSha256(doc.toLowerCase());
-      
       return new Response(JSON.stringify({
-        ok: true,
-        documentoConsultado: doc ? doc.slice(0, 4) + '***' : null,
-        sha256Prefixo: hash.slice(0, 8),
-        encontradoEmVazamentos: false,
-        riscoCredencial: 'BAIXO',
-        fontesAuditadas: ['HaveIBeenPwned Mirror', 'Bases Públicas Gov', 'DarkWeb Leaks 2024-2026'],
-        plano: hasApiKey ? 'Pro' : 'Gratuito'
+        ok: false,
+        error: 'Consulta de vazamentos indisponível: nenhuma fonte conectada.',
+        encontradoEmVazamentos: null,
+        plano
       }, null, 2), {
+        status: 501,
         headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
       });
     }
@@ -467,6 +451,7 @@ export default {
       };
 
       const resultado = AntiFraudePro.avaliarTransacao(body, contextoFinal);
+      resultado.plano = plano;
       resultado.deviceUuid = devInfo.deviceUuid;
       resultado.geolocalizacao = {
         ip: clientIp,
@@ -494,13 +479,49 @@ export default {
         'GET /api/antifraude/email?email={email}',
         'GET /api/reputacao-ip?ip={ip}',
         'POST /api/sanitizar-xss',
-        'GET /api/vazamentos?documento={doc}',
-        'POST /api/antifraude/sync',
         'GET /api/antifraude/health'
       ]
     }), {
       status: 404,
       headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS }
     });
+  }
+
+};
+
+export default {
+  scheduled: workerHandlers.scheduled,
+  async fetch(request, env = {}, ctx) {
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/$/, '') || '/';
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+    const clientIp = request.headers.get('cf-connecting-ip') || 'desconhecido';
+    const rl = checkRateLimit(clientIp, RATE_LIMIT, 60000);
+    if (!rl.ok) {
+      return erroJson(429, 'Limite de requisições excedido (Rate Limit: 120 req/min).', rl,
+        { 'Retry-After': String(Math.max(1, Math.ceil((rl.resetAt - Date.now()) / 1000))) });
+    }
+    for (const [rotas, metodos] of ROTAS_METODOS) {
+      if (rotas.includes(path) && !metodos.includes(request.method)) {
+        return erroJson(405, 'Método não permitido para este endpoint.', rl, { Allow: metodos.join(', ') });
+      }
+    }
+    if (request.method === 'POST') {
+      const declared = parseInt(request.headers.get('content-length') || '0', 10);
+      if (declared > MAX_BODY_BYTES) return erroJson(413, 'Corpo da requisição excede o limite permitido.', rl);
+      if (request.body) {
+        const text = await request.clone().text().catch(() => '');
+        if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) {
+          return erroJson(413, 'Corpo da requisição excede o limite permitido.', rl);
+        }
+      }
+    }
+    const resp = await workerHandlers.fetchInner(request, env, ctx);
+    const headers = new Headers(resp.headers);
+    for (const [k, v] of Object.entries(rateHeaders(rl))) headers.set(k, v);
+    if (!headers.has('Cache-Control')) headers.set('Cache-Control', 'no-store');
+    return new Response(resp.body, { status: resp.status, headers });
   }
 };
